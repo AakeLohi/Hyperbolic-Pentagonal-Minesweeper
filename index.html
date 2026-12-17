@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>EyeSweeper</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background: #f4f3ef; }
+  canvas { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="z"></canvas>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const SIZE_LEVELS = [21, 61, 166, 441, 1161];
+  const MINE_LEVELS = [9, 11, 15, 19, 24];
+
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  const zc = document.getElementById('z');
+  const zctx = zc.getContext('2d');
+  const bgCanvas = document.createElement('canvas');
+  const bctx = bgCanvas.getContext('2d');
+
+  const COL_PAPER = '#f4f3ef', COL_SCLERA = '#faf9f5', COL_UNREV_A = '#eae8e2', COL_UNREV_B = '#e2e0d9';
+  const COL_CHARCOAL = '#26262e', COL_INK = '#141418', COL_PERIM = '#101014', COL_BOOM = '#16161b';
+
+  const P_SIDES = 5, Q_VERTEX = 4, TILE_DEPTH = 5;
+  const DIAL_SPAN = 48 * Math.PI / 180, SQRT3 = Math.sqrt(3), TAU = Math.PI * 2, MAX_SECONDS = 999;
+
+  const rngOf = seed => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  const wrapAngle = a => ((a + Math.PI) % TAU + TAU) % TAU - Math.PI;
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1]];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1]];
+  const mul = (a, b) => [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]];
+  const conj = a => [a[0], -a[1]];
+  const div = (a, b) => {
+    const d = b[0] * b[0] + b[1] * b[1] || 1e-18;
+    return [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d];
+  };
+  const abs = a => Math.hypot(a[0], a[1]);
+
+  const mobiusTranslate = (z, a) => abs(a) < 1e-13 ? [z[0], z[1]] : div(sub(z, a), sub([1, 0], mul(conj(a), z)));
+  const mobiusTranslateInv = (w, a) => abs(a) < 1e-13 ? [w[0], w[1]] : div(add(w, a), add([1, 0], mul(conj(a), w)));
+  const hypDist = (z1, z2) => 2 * Math.atanh(Math.min(0.999999, abs(mobiusTranslate(z2, z1))));
+
+  const hyperbolicMidpoint = (z1, z2) => {
+    const d = mobiusTranslate(z2, z1), r = abs(d);
+    if (r < 1e-12) return [z1[0], z1[1]];
+    const s = 1 / (1 + Math.sqrt(Math.max(0, 1 - r * r)));
+    return mobiusTranslateInv([d[0] * s, d[1] * s], z1);
+  };
+
+  const geodesicCircleOrLine = (z1, z2) => {
+    const [x1, y1] = z1, [x2, y2] = z2;
+    const a1 = 2 * x1, b1 = 2 * y1, d1 = x1 * x1 + y1 * y1 + 1;
+    const a2 = 2 * x2, b2 = 2 * y2, d2 = x2 * x2 + y2 * y2 + 1;
+    const det = a1 * b2 - a2 * b1;
+    if (Math.abs(det) < 1e-9) {
+      const u = abs(z1) > 1e-12 ? z1 : z2, m = abs(u) || 1;
+      return { line: true, ux: u[0] / m, uy: u[1] / m };
+    }
+    const cx0 = (d1 * b2 - d2 * b1) / det, cy0 = (a1 * d2 - a2 * d1) / det;
+    return { line: false, cx: cx0, cy: cy0, r: Math.hypot(x1 - cx0, y1 - cy0) };
+  };
+
+  const reflectAcrossGeodesic = (z, z1, z2) => {
+    const g = geodesicCircleOrLine(z1, z2);
+    let r;
+    if (g.line) {
+      const u = [g.ux, g.uy];
+      r = mul(conj(z), mul(u, u));
+    } else {
+      const dx = z[0] - g.cx, dy = z[1] - g.cy, d = dx * dx + dy * dy;
+      if (d < 1e-15) return [z[0], z[1]];
+      const k = (g.r * g.r) / d;
+      r = [g.cx + dx * k, g.cy + dy * k];
+    }
+    const m = abs(r);
+    return m >= 0.999999 ? [(r[0] / m) * 0.999999, (r[1] / m) * 0.999999] : r;
+  };
+
+  const geodesicArcPoints = (z1, z2, steps = 10) => {
+    const g = geodesicCircleOrLine(z1, z2), out = [];
+    if (g.line) {
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        out.push([z1[0] + (z2[0] - z1[0]) * t, z1[1] + (z2[1] - z1[1]) * t]);
+      }
+      return out;
+    }
+    const a1 = Math.atan2(z1[1] - g.cy, z1[0] - g.cx);
+    const da = wrapAngle(Math.atan2(z2[1] - g.cy, z2[0] - g.cx) - a1);
+    for (let i = 0; i <= steps; i++) {
+      const a = a1 + (da * i) / steps;
+      let p = [g.cx + g.r * Math.cos(a), g.cy + g.r * Math.sin(a)];
+      const m = abs(p);
+      if (m >= 0.9999) p = [(p[0] / m) * 0.9999, (p[1] / m) * 0.9999];
+      out.push(p);
+    }
+    return out;
+  };
+
+  const basePentagonVertices = (p = P_SIDES, q = Q_VERTEX) => {
+    const coshRho = 1 / (Math.tan(Math.PI / p) * Math.tan(Math.PI / q));
+    const rEuclid = Math.tanh(0.5 * Math.acosh(Math.max(1, coshRho)));
+    const offset = Math.PI / 2 - Math.PI / p;
+    return Array.from({ length: p }, (_, k) => {
+      const a = offset + (TAU * k) / p;
+      return [rEuclid * Math.cos(a), rEuclid * Math.sin(a)];
+    });
+  };
+
+  let canonVerts = [], canonCenters = [], edgeNeighbors = [], allNeighbors = [], uniqEdges = [], tileSeeds = [];
+  let mines = [], revealed = [], flagged = [], adjMines = [], flagAnim = [], minesPlaced = false, originalMineCount = 0;
+  let selected = 0, sideIdx = 0, stepParity = 0, navStack = [], gameOver = false, won = false, boomIdx = -1;
+  const dials = [0, 0], shown = [0, 0], speed = [0, 0];
+  let springId = 0, audio = null, lastActionTime = 0;
+  let beaten = {};
+  try { beaten = JSON.parse(localStorage.getItem('eyesweeper-beaten')) || {}; } catch {}
+  const boardKey = (size, mine) => SIZE_LEVELS[size] + ':' + MINE_LEVELS[mine]
+  let drag = null, fx = null, fxWait = 0, full = null;
+  let timerStart = 0, elapsedSec = 0, timerId = 0;
+  let camA = [0, 0], targetA = [0, 0], camTheta = 0, targetTheta = 0;
+  let W = 0, H = 0, dpr = 1, cx = 0, cy = 0, R = 0, rafId = 0, lastT = 0;
+
+  function buildTiling() {
+    const seed = basePentagonVertices(P_SIDES, Q_VERTEX);
+    canonVerts = [seed];
+    canonCenters = [[0, 0]];
+    const q = [[seed, [0, 0], 0]];
+    for (let h = 0; h < q.length; h++) {
+      const [poly, c, d] = q[h];
+      if (d >= TILE_DEPTH) continue;
+      for (let i = 0; i < P_SIDES; i++) {
+        const z1 = poly[i], z2 = poly[(i + 1) % P_SIDES];
+        const np = poly.map(v => reflectAcrossGeodesic(v, z1, z2)).reverse();
+        const nc = reflectAcrossGeodesic(c, z1, z2);
+        if (!canonCenters.some(ex => hypDist(nc, ex) < 0.15)) {
+          canonVerts.push(np);
+          canonCenters.push(nc);
+          q.push([np, nc, d + 1]);
+        }
+      }
+    }
+    const n = canonVerts.length;
+    const mids = canonVerts.map(poly => poly.map((v, i) => hyperbolicMidpoint(v, poly[(i + 1) % P_SIDES])));
+    edgeNeighbors = Array.from({ length: n }, () => Array(P_SIDES).fill(-1));
+    allNeighbors = Array.from({ length: n }, () => []);
+    tileSeeds = Array.from({ length: n }, (_, i) => (Math.imul(i + 1, 2654435761) ^ 0x9e3779b9) >>> 0);
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        let shares = false;
+        for (let ei = 0; ei < P_SIDES; ei++) {
+          if (edgeNeighbors[i][ei] < 0) {
+            const ej = mids[j].findIndex(m => hypDist(mids[i][ei], m) < 0.08);
+            if (ej >= 0) { edgeNeighbors[i][ei] = j; edgeNeighbors[j][ej] = i; shares = true; }
+          }
+        }
+        if (!shares) {
+          outer: for (let vi = 0; vi < P_SIDES; vi++) {
+            for (let vj = 0; vj < P_SIDES; vj++) {
+              if (hypDist(canonVerts[i][vi], canonVerts[j][vj]) < 0.08) { shares = true; break outer; }
+            }
+          }
+        }
+        if (shares) { allNeighbors[i].push(j); allNeighbors[j].push(i); }
+      }
+    }
+    full = { verts: canonVerts, centers: canonCenters, edges: edgeNeighbors, all: allNeighbors };
+  }
+
+  function useTiles(n) {
+    canonVerts = full.verts.slice(0, n);
+    canonCenters = full.centers.slice(0, n);
+    edgeNeighbors = full.edges.slice(0, n).map(e => e.map(j => (j < n ? j : -1)));
+    allNeighbors = full.all.slice(0, n).map(a => a.filter(j => j < n));
+    uniqEdges = [];
+    for (let i = 0; i < n; i++) {
+      for (let ei = 0; ei < P_SIDES; ei++) {
+        const nb = edgeNeighbors[i][ei];
+        if (nb < 0 || i < nb) {
+          uniqEdges.push([i, ei, (Math.imul(i + 1, 73856093) ^ Math.imul(ei + 1, 19349663)) >>> 0]);
+        }
+      }
+    }
+  }
+
+  function playSfx(type) {
+    if (!audio) audio = new AudioContext();
+    if (audio.state === 'suspended') audio.resume();
+    const t = audio.currentTime, osc = audio.createOscillator(), vol = audio.createGain();
+    osc.connect(vol).connect(audio.destination);
+
+    if (type === 'dial') {
+      osc.type = 'square'; osc.frequency.value = 180;
+      vol.gain.setValueAtTime(0.08, t); vol.gain.exponentialRampToValueAtTime(0.001, t + 0.035);
+      osc.start(t); osc.stop(t + 0.04);
+    } else if (type === 'flag') {
+      osc.type = 'sine'; osc.frequency.setValueAtTime(500, t); osc.frequency.exponentialRampToValueAtTime(300, t + 0.05);
+      vol.gain.setValueAtTime(0.12, t); vol.gain.linearRampToValueAtTime(0, t + 0.05);
+      osc.start(t); osc.stop(t + 0.06);
+    } else if (type === 'unflag') {
+      osc.type = 'sine'; osc.frequency.setValueAtTime(300, t); osc.frequency.exponentialRampToValueAtTime(200, t + 0.05);
+      vol.gain.setValueAtTime(0.08, t); vol.gain.linearRampToValueAtTime(0, t + 0.05);
+      osc.start(t); osc.stop(t + 0.06);
+    } else if (type === 'reveal') {
+      osc.type = 'triangle'; osc.frequency.setValueAtTime(150, t); osc.frequency.exponentialRampToValueAtTime(100, t + 0.05);
+      vol.gain.setValueAtTime(0.06, t); vol.gain.linearRampToValueAtTime(0, t + 0.05);
+      osc.start(t); osc.stop(t + 0.06);
+    } else if (type === 'boom') {
+      osc.type = 'square'; osc.frequency.setValueAtTime(100, t); osc.frequency.exponentialRampToValueAtTime(20, t + 0.3);
+      vol.gain.setValueAtTime(0.2, t); vol.gain.exponentialRampToValueAtTime(0.01, t + 0.3);
+      osc.start(t); osc.stop(t + 0.4);
+    } else if (type === 'win') {
+      [400, 500, 600].forEach((f, i) => {
+        const o = audio.createOscillator(), v = audio.createGain();
+        o.type = 'sine'; o.frequency.value = f;
+        v.gain.setValueAtTime(0, t + i * 0.1); v.gain.linearRampToValueAtTime(0.1, t + i * 0.1 + 0.05); v.gain.exponentialRampToValueAtTime(0.01, t + i * 0.1 + 0.4);
+        o.connect(v).connect(audio.destination); o.start(t + i * 0.1); o.stop(t + i * 0.1 + 0.5);
+      });
+    }
+  }
+
+  function stopTimer() { clearInterval(timerId); timerId = 0; }
+  function startTimer() {
+    stopTimer();
+    timerStart = performance.now();
+    elapsedSec = 0;
+    timerId = setInterval(() => {
+      if (gameOver || won) return stopTimer();
+      const next = Math.floor((performance.now() - timerStart) / 1000);
+      if (next >= MAX_SECONDS) {
+        elapsedSec = MAX_SECONDS; gameOver = true;
+        stopTimer(); draw(); endEffect();
+      } else if (next !== elapsedSec) {
+        elapsedSec = next; draw();
+      }
+    }, 200);
+  }
+
+  function alignTarget(tileIdx, sIdx, snap = false) {
+    targetA = canonCenters[tileIdx];
+    const poly = canonVerts[tileIdx];
+    const mid = hyperbolicMidpoint(mobiusTranslate(poly[sIdx], targetA), mobiusTranslate(poly[(sIdx + 1) % P_SIDES], targetA));
+    targetTheta = wrapAngle(Math.PI / 2 - Math.atan2(mid[1], mid[0]));
+    if (snap) { camA = [targetA[0], targetA[1]]; camTheta = targetTheta; }
+    kick();
+  }
+
+  function reset() {
+    stopTimer(); clearTimeout(fxWait); fx = null;
+    useTiles(SIZE_LEVELS[dials[0]]);
+    const n = canonVerts.length;
+    mines = Array(n).fill(false); revealed = Array(n).fill(false); flagged = Array(n).fill(false); flagAnim = Array(n).fill(0); adjMines = Array(n).fill(0);
+    minesPlaced = false; originalMineCount = Math.round(n * MINE_LEVELS[dials[1]] / 100);
+    selected = 0; sideIdx = 0; stepParity = 0; navStack = []; gameOver = false; won = false; boomIdx = -1; elapsedSec = 0;
+    alignTarget(selected, sideIdx, true);
+    draw();
+  }
+
+  function rotate(dir) {
+    if (gameOver || won) return;
+    sideIdx = (sideIdx + dir + P_SIDES) % P_SIDES;
+    alignTarget(selected, sideIdx, false);
+  }
+
+  function stepForward() {
+    if (gameOver || won) return;
+    const nb = edgeNeighbors[selected][sideIdx];
+    if (nb < 0) return;
+    const entrySide = edgeNeighbors[nb].indexOf(selected);
+    if (entrySide < 0) return;
+    const fromTile = selected, fromSide = sideIdx, fromParity = stepParity;
+    const toSide = (entrySide + (stepParity === 0 ? 2 : 3)) % P_SIDES;
+    stepParity ^= 1;
+    navStack.push({ fromTile, fromSide, fromParity, toTile: nb, toSide });
+    selected = nb; sideIdx = toSide;
+    alignTarget(selected, sideIdx, false);
+  }
+
+  function stepBackward() {
+    if (gameOver || won) return;
+    const top = navStack.length ? navStack[navStack.length - 1] : null;
+    if (top && selected === top.toTile && sideIdx === top.toSide) {
+      navStack.pop();
+      selected = top.fromTile; sideIdx = top.fromSide; stepParity = top.fromParity;
+      alignTarget(selected, sideIdx, false);
+      return;
+    }
+    const poly = canonVerts[selected], c = canonCenters[selected];
+    let backSide = (sideIdx + 2) % P_SIDES, bestErr = Infinity;
+    for (let s = 0; s < P_SIDES; s++) {
+      const m = hyperbolicMidpoint(mobiusTranslate(poly[s], c), mobiusTranslate(poly[(s + 1) % P_SIDES], c));
+      const ang = Math.atan2(m[1], m[0]) + camTheta, err = Math.abs(wrapAngle(ang + Math.PI / 2));
+      if (err < bestErr) { bestErr = err; backSide = s; }
+    }
+    const nb = edgeNeighbors[selected][backSide];
+    if (nb < 0) return;
+    const entrySide = edgeNeighbors[nb].indexOf(selected);
+    if (entrySide < 0) return;
+    navStack = []; selected = nb;
+    sideIdx = (entrySide + (stepParity === 0 ? 2 : 3)) % P_SIDES;
+    stepParity ^= 1;
+    alignTarget(selected, sideIdx, false);
+  }
+
+  function placeMines(safeIdx) {
+    const forbidden = new Set([safeIdx, ...allNeighbors[safeIdx]]), pool = [];
+    for (let i = 0; i < canonVerts.length; i++) if (!forbidden.has(i)) pool.push(i);
+    const count = Math.min(originalMineCount, pool.length);
+    for (let i = 0; i < count; i++) {
+      const j = i + Math.floor(Math.random() * (pool.length - i));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+      mines[pool[i]] = true;
+    }
+    originalMineCount = count;
+    for (let i = 0; i < canonVerts.length; i++) {
+      let c = 0;
+      for (const nb of allNeighbors[i]) if (mines[nb]) c++;
+      adjMines[i] = c;
+    }
+    minesPlaced = true;
+    startTimer();
+  }
+
+  function revealBFS(start) {
+    const stack = [start];
+    while (stack.length) {
+      const i = stack.pop();
+      if (revealed[i] || flagged[i]) continue;
+      revealed[i] = true;
+      if (mines[i]) { gameOver = true; boomIdx = i; stopTimer(); return; }
+      if (adjMines[i] === 0) {
+        for (const nb of allNeighbors[i]) if (!revealed[nb] && !flagged[nb]) stack.push(nb);
+      }
+    }
+  }
+
+  function checkWin() {
+    if (gameOver) return;
+    let safe = 0, got = 0;
+    for (let i = 0; i < canonVerts.length; i++) {
+      if (!mines[i]) { safe++; if (revealed[i]) got++; }
+    }
+    if (got >= safe) {
+      won = true; stopTimer(); beaten[boardKey(...dials)] = true;
+      try { localStorage.setItem('eyesweeper-beaten', JSON.stringify(beaten)); } catch {}
+    }
+  }
+
+  function revealOrChord() {
+    if (gameOver || won || flagged[selected]) return;
+    if (!minesPlaced) placeMines(selected);
+    let didReveal = false;
+    
+    if (revealed[selected]) {
+      let fc = 0;
+      for (const nb of allNeighbors[selected]) if (flagged[nb]) fc++;
+      if (adjMines[selected] > 0 && fc === adjMines[selected]) {
+        for (const nb of allNeighbors[selected]) {
+          if (!flagged[nb] && !revealed[nb]) { revealBFS(nb); didReveal = true; }
+        }
+        checkWin();
+      }
+    } else {
+      revealBFS(selected); checkWin(); didReveal = true;
+    }
+    
+    if (gameOver) playSfx('boom');
+    else if (won) playSfx('win');
+    else if (didReveal) playSfx('reveal');
+
+    draw();
+    if (gameOver || won) endEffect();
+  }
+
+  function toggleFlag() {
+    if (gameOver || won || revealed[selected]) return;
+    flagged[selected] = !flagged[selected];
+    if (flagged[selected]) {
+      lastActionTime = performance.now();
+      flagAnim[selected] = lastActionTime;
+    }
+    playSfx(flagged[selected] ? 'flag' : 'unflag');
+    kick();
+  }
+
+  function formatMinesLeft() {
+    let used = 0;
+    for (let i = 0; i < flagged.length; i++) if (flagged[i]) used++;
+    const val = originalMineCount - used;
+    return val >= 0 ? String(Math.min(999, val)).padStart(3, '0') : '-' + String(Math.min(99, Math.abs(val))).padStart(2, '0');
+  }
+
+  function formatTimer() { return String(Math.min(MAX_SECONDS, Math.max(0, elapsedSec))).padStart(3, '0'); }
+
+  function traceEyePath(c, expand = 0) {
+    c.beginPath();
+    c.arc(cx, cy + R, 2 * R + expand, -5 * Math.PI / 6, -Math.PI / 6, false);
+    c.arc(cx, cy - R, 2 * R + expand, Math.PI / 6, 5 * Math.PI / 6, false);
+    c.closePath();
+  }
+
+  function renderBackground() {
+    bgCanvas.width = Math.floor(W * dpr); bgCanvas.height = Math.floor(H * dpr);
+    bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    traceEyePath(bctx, 8); bctx.fillStyle = COL_PAPER; bctx.fill();
+    traceEyePath(bctx, 0); bctx.fillStyle = COL_SCLERA; bctx.fill();
+    bctx.save(); traceEyePath(bctx, 0); bctx.clip();
+    for (let i = 1; i <= 4; i++) {
+      bctx.strokeStyle = `rgba(20,20,24,${(0.20 - i * 0.038).toFixed(2)})`; bctx.lineWidth = 0.65;
+      bctx.beginPath();
+      bctx.arc(cx, cy + R, 2 * R - i * 4, -5 * Math.PI / 6, -Math.PI / 6, false); bctx.stroke();
+      bctx.beginPath();
+      bctx.arc(cx, cy - R, 2 * R - i * 4, Math.PI / 6, 5 * Math.PI / 6, false); bctx.stroke();
+    }
+    bctx.restore();
+    bctx.lineWidth = 0.9;
+    for (const side of [-1, 1]) {
+      bctx.save(); traceEyePath(bctx); bctx.clip();
+      for (let i = 0; i < 8; i++) {
+        bctx.strokeStyle = `rgba(20,20,24,${0.5 - i * 0.05})`; bctx.beginPath();
+        for (let k = 0; k <= 240; k++) {
+          const a = k * TAU / 240, r = R * (0.56 + i * 0.033 + 0.012 * Math.sin(18 * a + i * 2));
+          bctx.lineTo(cx + side * SQRT3 * R + r * Math.cos(a), cy + r * Math.sin(a));
+        }
+        bctx.stroke();
+      }
+      bctx.restore();
+    }
+    traceEyePath(bctx, 0); bctx.strokeStyle = COL_INK; bctx.lineWidth = 2.0; bctx.stroke();
+    traceEyePath(bctx, 3.5); bctx.strokeStyle = 'rgba(20,20,24,0.42)'; bctx.lineWidth = 0.85; bctx.stroke();
+    for (const [r, col, lw] of [[R, COL_INK, 2.1], [R + 3.5, 'rgba(20,20,24,0.38)', 0.75]]) {
+      bctx.strokeStyle = col; bctx.lineWidth = lw; bctx.beginPath(); bctx.arc(cx, cy, r, 0, TAU); bctx.stroke();
+    }
+  }
+
+  const ZOOM = 1.42;
+  const ringArt = (() => {
+    const art = new Path2D();
+    const at = (s, r) => [r * Math.sin(s * TAU / 10), -r * Math.cos(s * TAU / 10)];
+    const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    for (let s = 0; s < 10; s++) {
+      const a = at(s, 1), b = at(s, ZOOM), c = at(s + 1, 1), d = at(s + 1, ZOOM);
+      for (let k = 0; k <= 20; k++) {
+        art.moveTo(...mix(a, b, k / 20)); art.lineTo(...mix(c, d, 1 - k / 20));
+        if (k % 2) continue;
+        art.moveTo(...mix(a, c, k / 20)); art.lineTo(...mix(b, d, k / 20));
+      }
+      art.moveTo(...a); art.lineTo(...c); art.moveTo(...a); art.lineTo(...b);
+    }
+    return art;
+  })();
+
+  function drawTunnel(now) {
+    zctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    zctx.fillStyle = COL_PAPER; zctx.fillRect(0, 0, W, H);
+    zctx.translate(cx, cy);
+    const phase = (now / 5000) % 2;
+    for (let k = -2; k < 9; k++) {
+      const r = R * ZOOM ** (k + phase);
+      zctx.save(); zctx.scale(r, r); zctx.lineWidth = 0.75 / r; zctx.strokeStyle = `rgba(20,20,24,${k % 2 ? 0.3 : 0.46})`;
+      zctx.stroke(ringArt); zctx.restore();
+    }
+    requestAnimationFrame(drawTunnel);
+  }
+
+  function dialGeom(d) {
+    return { y: d ? cy - R : cy + R, mid: d ? Math.PI / 2 : -Math.PI / 2, r0: 2 * R + 7, r1: 2 * R + 7 + R * 0.17 };
+  }
+
+  const dialAngle = (d, v) => dialGeom(d).mid + (d ? -1 : 1) * (v / 2 - 1) * DIAL_SPAN * 0.85;
+
+  function drawDial(d) {
+    const { y, mid, r0, r1 } = dialGeom(d), a = dialAngle(d, shown[d]), half = 0.04, step = 7 * Math.PI / 180;
+    const band = (from, to) => {
+      ctx.beginPath(); ctx.arc(cx, y, r1, from, to); ctx.arc(cx, y, r0, to, from, true); ctx.closePath();
+    };
+    band(mid - DIAL_SPAN, mid + DIAL_SPAN); ctx.fillStyle = COL_UNREV_B; ctx.fill();
+    ctx.save(); ctx.clip();
+    band(a - half, a + half); ctx.fillStyle = '#9a988f'; ctx.fill(); ctx.strokeStyle = COL_INK; ctx.lineWidth = 1.4; ctx.stroke();
+    ctx.strokeStyle = 'rgba(20,20,24,0.55)'; ctx.lineWidth = 1; ctx.beginPath();
+    for (let k = -90; k <= 90; k++) {
+      const t = a + k * step / 4;
+      ctx.moveTo(cx + Math.cos(t) * r0, y + Math.sin(t) * r0); ctx.lineTo(cx + Math.cos(t) * r1, y + Math.sin(t) * r1);
+    }
+    ctx.stroke(); ctx.restore();
+    band(mid - DIAL_SPAN, mid + DIAL_SPAN); ctx.strokeStyle = COL_INK; ctx.lineWidth = 2.4; ctx.stroke();
+    for (let v = 0; v < 5; v++) {
+      const t = dialAngle(d, v), done = beaten[d ? boardKey(dials[0], v) : boardKey(v, dials[1])];
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(t) * (r1 + R * 0.03), y + Math.sin(t) * (r1 + R * 0.03), R * 0.016, 0, TAU);
+      ctx.fillStyle = done ? COL_INK : COL_PAPER; ctx.fill(); ctx.lineWidth = 1.4; ctx.stroke();
+    }
+  }
+
+  function drawCounters() {
+    ctx.save();
+    traceEyePath(ctx);
+    ctx.clip();
+    for (const [side, text] of [[-1, formatMinesLeft()], [1, formatTimer()]]) {
+      const x = cx + side * SQRT3 * R;
+      ctx.strokeStyle = COL_INK;
+      for (const [r, width] of [[0.52, 2], [0.47, 0.9]]) {
+        ctx.beginPath();
+        ctx.arc(x, cy, r * R, 0, TAU);
+        if (r > 0.5) { ctx.fillStyle = COL_PAPER; ctx.fill(); }
+        ctx.lineWidth = width;
+        ctx.stroke();
+      }
+      ctx.font = 'bold ' + (R * 0.11) + 'px monospace';
+      ctx.fillStyle = COL_INK;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, x - side * 0.29 * R, cy);
+    }
+    ctx.restore();
+  }
+
+  function draftArc(c, pts, seed, amp) {
+    if (pts.length < 2) return;
+    const r = rngOf(seed);
+    c.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const jx = (r() - 0.5) * amp, jy = (r() - 0.5) * amp;
+      if (i === 0) c.moveTo(pts[i][0] + jx, pts[i][1] + jy);
+      else c.lineTo(pts[i][0] + jx, pts[i][1] + jy);
+    }
+    c.stroke();
+  }
+
+  function drawStarburstMine(c, sx, sy, sz, fillCol, coreHoleCol) {
+    const mr = sz * 0.36;
+    c.fillStyle = fillCol; c.beginPath(); c.arc(sx, sy, mr, 0, TAU); c.fill();
+    c.strokeStyle = fillCol; c.lineWidth = Math.max(1.0, mr * 0.24);
+    for (let k = 0; k < 8; k++) {
+      const a = (k * TAU) / 8, len = k % 2 === 0 ? mr * 1.72 : mr * 1.42;
+      c.beginPath(); c.moveTo(sx + Math.cos(a) * mr * 0.72, sy + Math.sin(a) * mr * 0.72);
+      c.lineTo(sx + Math.cos(a) * len, sy + Math.sin(a) * len); c.stroke();
+    }
+    c.fillStyle = coreHoleCol; c.beginPath(); c.arc(sx, sy, mr * 0.26, 0, TAU); c.fill();
+  }
+
+  function draw() {
+    if (fx && fx.type === 'dive') return;
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(bgCanvas, 0, 0, W, H);
+    const rot = [Math.cos(camTheta), Math.sin(camTheta)];
+    const viewTransform = z => mul(mobiusTranslate(z, camA), rot);
+    const toPx = z => [cx + z[0] * R, cy - z[1] * R];
+    ctx.save();
+    ctx.beginPath(); ctx.arc(cx, cy, R - 1, 0, TAU); ctx.clip();
+    ctx.fillStyle = COL_SCLERA; ctx.fillRect(cx - R, cy - R, 2 * R, 2 * R);
+
+    const n = canonVerts.length;
+    const vVerts = canonVerts.map(poly => poly.map(viewTransform));
+    const vCenters = canonCenters.map(viewTransform);
+    const arcsPx = Array.from({ length: n }, () => Array(P_SIDES));
+    const polys = Array(n);
+
+    for (let i = 0; i < n; i++) {
+      const vv = vVerts[i], perim = [];
+      const steps = abs(vCenters[i]) > 0.74 ? 5 : 10;
+      for (let ei = 0; ei < P_SIDES; ei++) {
+        const arc = geodesicArcPoints(vv[ei], vv[(ei + 1) % P_SIDES], steps).map(toPx);
+        arcsPx[i][ei] = arc;
+        for (let k = 0; k < arc.length - 1; k++) perim.push(arc[k]);
+      }
+      polys[i] = perim;
+    }
+
+    for (let i = 0; i < n; i++) {
+      const p = polys[i];
+      ctx.beginPath();
+      p.forEach((pt, k) => (k ? ctx.lineTo(pt[0], pt[1]) : ctx.moveTo(pt[0], pt[1])));
+      ctx.closePath();
+
+      if (gameOver && i === boomIdx) {
+        ctx.fillStyle = COL_BOOM; ctx.fill();
+      } else if (!revealed[i]) {
+        ctx.fillStyle = (i % 2 === 0) ? COL_UNREV_A : COL_UNREV_B; ctx.fill();
+      } else {
+        ctx.fillStyle = COL_SCLERA; ctx.fill();
+      }
+    }
+
+    ctx.lineCap = 'round';
+    for (const [i, ei, sd] of uniqEdges) {
+      const dist = abs(vCenters[i]);
+      ctx.strokeStyle = '#1c1c22'; ctx.lineWidth = Math.max(0.6, 1.8 - dist * 1.2);
+      draftArc(ctx, arcsPx[i][ei], sd, Math.max(0.16, 0.38 * (1 - dist * 0.6)));
+    }
+
+    const cluster = new Set([selected, ...allNeighbors[selected]]);
+    for (const t of cluster) {
+      for (let ei = 0; ei < P_SIDES; ei++) {
+        const nb = edgeNeighbors[t][ei];
+        if (nb < 0 || !cluster.has(nb)) {
+          const arc = arcsPx[t][ei];
+          ctx.strokeStyle = COL_PERIM; ctx.lineWidth = 3.8; draftArc(ctx, arc, tileSeeds[t] + ei * 11, 0.18);
+          ctx.strokeStyle = COL_SCLERA; ctx.lineWidth = 1.05; ctx.setLineDash([4, 4]); draftArc(ctx, arc, tileSeeds[t] + ei * 11, 0.18);
+          ctx.setLineDash([]);
+        }
+      }
+    }
+
+    for (let ei = 0; ei < P_SIDES; ei++) {
+      ctx.strokeStyle = COL_INK; ctx.lineWidth = 2.4; draftArc(ctx, arcsPx[selected][ei], tileSeeds[selected] + ei * 29, 0.18);
+    }
+
+    for (let i = 0; i < n; i++) {
+      const vc = vCenters[i], r = abs(vc), sc = Math.max(0, 1 - r * r), sz = R * 0.125 * sc;
+      if (sz < 5.5) continue;
+      const [sx, sy] = toPx(vc);
+
+      if ((gameOver || won) && mines[i]) {
+        if (gameOver && i === boomIdx) {
+          ctx.strokeStyle = COL_SCLERA; ctx.lineWidth = Math.max(1.1, sz * 0.08);
+          for (let k = 0; k < 12; k++) {
+            const a = (k * TAU) / 12, len = k % 2 === 0 ? sz * 1.15 : sz * 0.72;
+            ctx.beginPath(); ctx.moveTo(sx + Math.cos(a) * sz * 0.25, sy + Math.sin(a) * sz * 0.25);
+            ctx.lineTo(sx + Math.cos(a) * len, sy + Math.sin(a) * len); ctx.stroke();
+          }
+          drawStarburstMine(ctx, sx, sy, sz, COL_SCLERA, COL_BOOM);
+        } else {
+          drawStarburstMine(ctx, sx, sy, sz, won ? 'rgba(20,20,24,0.68)' : COL_INK, COL_SCLERA);
+        }
+      } else if (flagged[i]) {
+        let pop = 1;
+        if (flagAnim[i]) {
+          const dt = (performance.now() - flagAnim[i]) / 200;
+          if (dt < 1) pop = 1 - Math.pow(1 - dt, 3) + Math.sin(dt * Math.PI) * 0.2;
+        }
+        const h = sz * 0.52 * pop;
+
+        ctx.strokeStyle = COL_INK; ctx.lineWidth = Math.max(1.2, h * 0.15); ctx.beginPath();
+        ctx.moveTo(sx - h * 0.42, sy + h * 0.62); ctx.lineTo(sx + h * 0.28, sy + h * 0.62);
+        ctx.moveTo(sx - h * 0.18, sy + h * 0.62); ctx.lineTo(sx - h * 0.18, sy - h * 0.62); ctx.stroke();
+        ctx.save(); ctx.beginPath();
+        ctx.moveTo(sx - h * 0.18, sy - h * 0.6); ctx.lineTo(sx + h * 0.66, sy - h * 0.22);
+        ctx.lineTo(sx - h * 0.18, sy + h * 0.14); ctx.closePath();
+        ctx.fillStyle = COL_SCLERA; ctx.fill(); ctx.save(); ctx.clip();
+        ctx.fillStyle = COL_INK; ctx.fillRect(sx - h * 0.2, sy - h * 0.44, h * 0.9, h * 0.18);
+        ctx.fillRect(sx - h * 0.2, sy - h * 0.08, h * 0.9, h * 0.16); ctx.restore();
+        ctx.strokeStyle = COL_INK; ctx.lineWidth = Math.max(1.0, h * 0.12); ctx.stroke(); ctx.restore();
+        if (gameOver && !mines[i]) {
+          for (const [col, lw] of [[COL_INK, Math.max(1.9, h * 0.22)], [COL_SCLERA, Math.max(0.7, h * 0.07)]]) {
+            ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.beginPath();
+            ctx.moveTo(sx - h * 0.68, sy - h * 0.68); ctx.lineTo(sx + h * 0.68, sy + h * 0.68);
+            ctx.moveTo(sx + h * 0.68, sy - h * 0.68); ctx.lineTo(sx - h * 0.68, sy + h * 0.68); ctx.stroke();
+          }
+        }
+      } else if (revealed[i] && adjMines[i] > 0) {
+        const val = adjMines[i], digitH = val >= 10 ? sz * 0.56 : sz * 0.68;
+        ctx.font = 'bold ' + digitH + 'px sans-serif';
+        ctx.fillStyle = COL_INK;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(val), sx, sy);
+      }
+
+      if (i === selected && !gameOver && !won) {
+        const cyOff = -sz * 0.82, cw = sz * 0.22, ch = sz * 0.18;
+        ctx.strokeStyle = COL_CHARCOAL; ctx.lineWidth = Math.max(1.3, sz * 0.1); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+        ctx.beginPath(); ctx.moveTo(sx - cw, sy + cyOff + ch); ctx.lineTo(sx, sy + cyOff - ch * 0.4); ctx.lineTo(sx + cw, sy + cyOff + ch); ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    drawCounters(); drawDial(0); drawDial(1);
+    if (fx && fx.type === 'blink') drawLids((performance.now() - fx.start) / 900);
+  }
+
+  function endEffect() { fxWait = setTimeout(won ? startDive : startBlink, won ? 500 : 1500); }
+
+  function drawLids(t) {
+    const shut = Math.sin(Math.PI * Math.min(1, t)), h = R * 1.02 * shut;
+    ctx.save(); traceEyePath(ctx); ctx.clip();
+    for (const side of [-1, 1]) {
+      const edge = cy + side * (R * 1.02 - h);
+      ctx.beginPath(); ctx.rect(cx - 2 * R, side < 0 ? edge - 2 * R : edge, 4 * R, 2 * R);
+      ctx.fillStyle = COL_UNREV_A; ctx.fill(); ctx.strokeStyle = COL_INK; ctx.lineWidth = 3; ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function startBlink() {
+    const blink = { type: 'blink', start: performance.now() }; let swapped = false; fx = blink;
+    const frame = now => {
+      if (fx !== blink && !swapped) return;
+      const t = (now - blink.start) / 900;
+      if (t >= 0.5 && !swapped) { swapped = true; reset(); fx = blink; }
+      if (t >= 1) fx = null;
+      draw();
+      if (fx === blink) requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
+
+  function snapshot(withBackground) {
+    const copy = document.createElement('canvas'); copy.width = cv.width; copy.height = cv.height;
+    const c = copy.getContext('2d');
+    if (withBackground) c.drawImage(zc, 0, 0);
+    c.drawImage(cv, 0, 0); return copy;
+  }
+
+  function startDive() {
+    const wonShot = snapshot(true);
+    reset(); draw();
+    const freshBoard = snapshot(false), freshShot = snapshot(true), dive = { type: 'dive', start: performance.now() };
+    fx = dive; const DEPTH = 4, smooth = v => { v = Math.max(0, Math.min(1, v)); return v * v * (3 - 2 * v); };
+    const frame = now => {
+      if (fx !== dive) return;
+      const t = Math.min(1, (now - dive.start) / 5500), e = smooth(t), twist = Math.sin(Math.PI * t) * 0.9;
+      ctx.save(); ctx.drawImage(wonShot, 0, 0, W, H);
+      for (let i = 0; i <= DEPTH; i++) {
+        const scale = Math.pow(2, DEPTH * e - i);
+        ctx.globalAlpha = i ? smooth((t - 0.2) / 0.3) : 1;
+        ctx.translate(cx, cy); ctx.save(); ctx.rotate((i - DEPTH * e) * twist); ctx.scale(scale, scale);
+        ctx.drawImage(i < DEPTH ? wonShot : freshShot, -cx, -cy, W, H); ctx.restore();
+        if (i === DEPTH) break;
+        ctx.beginPath(); ctx.arc(0, 0, R * scale, 0, TAU); ctx.clip();
+        ctx.fillStyle = COL_PAPER; ctx.fill(); ctx.translate(-cx, -cy);
+      }
+      ctx.restore();
+      ctx.save(); ctx.translate(cx, cy); ctx.globalAlpha = 1 - smooth((t - 0.35) / 0.4); ctx.strokeStyle = COL_INK;
+      const spread = smooth(t / 0.4);
+      for (let m = 1; m <= 16; m++) {
+        ctx.lineWidth = 1 + m * 0.35 * spread;
+        ctx.beginPath(); ctx.arc(0, 0, R * Math.pow(1.16, m * spread) * Math.pow(2, DEPTH * e), 0, TAU); ctx.stroke();
+      }
+      ctx.restore();
+      ctx.globalAlpha = smooth((t - 0.75) / 0.25);
+      ctx.drawImage(zc, 0, 0, W, H); ctx.drawImage(freshBoard, 0, 0, W, H);
+      ctx.globalAlpha = 1;
+      if (t < 1) requestAnimationFrame(frame); else { fx = null; draw(); }
+    };
+    requestAnimationFrame(frame);
+  }
+
+  function tick(now) {
+    const dt = Math.min(0.05, (now - lastT) / 1000 || 0.016); lastT = now;
+    const k = Math.min(1, dt * 13), da = mobiusTranslate(targetA, camA), dT = wrapAngle(targetTheta - camTheta);
+    const movingA = abs(da) > 4e-4, movingT = Math.abs(dT) > 4e-4;
+    camA = movingA ? mobiusTranslateInv([da[0] * k, da[1] * k], camA) : [targetA[0], targetA[1]];
+    camTheta = movingT ? camTheta + dT * k : targetTheta;
+    
+    const animating = (now - lastActionTime) < 200; // Keep ticking for flag pop animation
+    draw(); 
+    rafId = (movingA || movingT || animating) ? requestAnimationFrame(tick) : 0;
+  }
+
+  function kick() { if (!rafId) { lastT = performance.now(); rafId = requestAnimationFrame(tick); } }
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = Math.floor(W * dpr); cv.height = Math.floor(H * dpr); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    zc.width = cv.width; zc.height = cv.height;
+    cx = W * 0.5; cy = H * 0.5; R = Math.min(W / 4.45, H / 2.55);
+    renderBackground(); draw();
+  }
+
+  window.addEventListener('resize', resize);
+  window.addEventListener('keydown', e => {
+    const k = e.key;
+    if (k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight' || k === ' ') e.preventDefault();
+    if (k === 'r' || k === 'R') { reset(); draw(); }
+    else if (fx) return;
+    else if (k === 'ArrowUp') stepForward();
+    else if (k === 'ArrowDown') stepBackward();
+    else if (k === 'ArrowLeft') rotate(1);
+    else if (k === 'ArrowRight') rotate(4);
+    else if (k === ' ') revealOrChord();
+    else if (k === 'Enter') toggleFlag();
+  });
+
+  const dialsLocked = () => fx || (minesPlaced && !gameOver && !won);
+  function dialAt(e) {
+    return [0, 1].find(d => {
+      const { y, mid, r0, r1 } = dialGeom(d), r = Math.hypot(e.clientX - cx, e.clientY - y), a = Math.atan2(e.clientY - y, e.clientX - cx);
+      return r >= r0 && r <= r1 && Math.abs(wrapAngle(a - mid)) <= DIAL_SPAN;
+    });
+  }
+
+  function spring() {
+    let moving = false;
+    for (const d of [0, 1]) {
+      const pull = drag && drag.d === d ? (drag.value - dials[d]) * 0.18 : 0;
+      speed[d] = (speed[d] + (dials[d] + pull - shown[d]) * 0.35) * 0.55;
+      shown[d] += speed[d];
+      if (Math.abs(speed[d]) > 0.001) moving = true;
+    }
+    draw(); springId = moving ? requestAnimationFrame(spring) : 0;
+  }
+
+  const wake = () => { if (!springId) springId = requestAnimationFrame(spring); };
+
+  function setDial(d, value) {
+    wake(); if (Math.abs(value - dials[d]) < 0.6) return;
+    dials[d] = Math.round(value); playSfx('dial'); reset();
+  }
+
+  const clampDial = v => Math.max(0, Math.min(4, v));
+  function dragTo(e) {
+    const perStep = (2 * R + R * 0.09) * DIAL_SPAN * 0.85 / 2;
+    drag.value = clampDial(drag.from + (e.clientX - drag.x) / perStep);
+    setDial(drag.d, drag.value);
+  }
+
+  cv.addEventListener('pointerdown', e => {
+    const d = dialAt(e); if (d === undefined || dialsLocked()) return;
+    drag = { d, x: e.clientX, from: dials[d], value: dials[d] }; cv.setPointerCapture(e.pointerId);
+  });
+  cv.addEventListener('pointermove', e => {
+    cv.style.cursor = drag ? 'grabbing' : dialAt(e) !== undefined && !dialsLocked() ? 'grab' : '';
+    if (drag) dragTo(e);
+  });
+  for (const type of ['pointerup', 'pointercancel']) cv.addEventListener(type, () => { drag = null; wake(); });
+  cv.addEventListener('wheel', e => {
+    const d = dialAt(e); if (d === undefined || dialsLocked()) return;
+    e.preventDefault(); setDial(d, clampDial(dials[d] - Math.sign(e.deltaY)));
+  }, { passive: false });
+
+  buildTiling(); useTiles(SIZE_LEVELS[0]); resize(); reset(); requestAnimationFrame(drawTunnel);
+})();
+</script>
+</body>
+</html>
